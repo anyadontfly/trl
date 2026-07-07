@@ -968,6 +968,7 @@ class GRPOTrainer(_BaseTrainer):
         pixel_attention_mask=None,
         image_sizes=None,
         image_position_ids=None,
+        mm_token_type_ids=None,
     ):
         if is_peft_model(unwrapped_model):
             unwrapped_model = unwrapped_model.base_model.model
@@ -978,6 +979,8 @@ class GRPOTrainer(_BaseTrainer):
         # For Qwen models:
         if image_grid_thw is not None and pixel_values is not None:
             model_inputs["image_grid_thw"] = image_grid_thw
+        if mm_token_type_ids is not None:
+            model_inputs["mm_token_type_ids"] = mm_token_type_ids
         # For Gemma, SmolVLM2, LLaVa-Next etc.:
         if pixel_values is not None:
             model_inputs["pixel_values"] = pixel_values
@@ -1695,6 +1698,7 @@ class GRPOTrainer(_BaseTrainer):
 
         # Copy the prompts to avoid modifying the original list
         prompts = copy.deepcopy(prompts)
+        multimodal_fields = {}   # default; rollout/tokenize branches may overwrite
 
         if self.rollout_func is not None:
             # Keep vLLM weights in sync for custom rollouts that rely on vLLM utilities.
@@ -1712,10 +1716,11 @@ class GRPOTrainer(_BaseTrainer):
             if missing_keys:
                 missing_keys_list = sorted(missing_keys)
                 raise ValueError(f"rollout_func must return keys {missing_keys_list} in its output dict.")
-            extra_fields = {k: v for k, v in output.items() if k not in required_keys}
+            _reserved = required_keys | {"images", "multimodal_fields", "env_mask"}
+            extra_fields = {k: v for k, v in output.items() if k not in _reserved}
             prompt_ids, completion_ids, logprobs = output["prompt_ids"], output["completion_ids"], output["logprobs"]
-            images = None
-            multimodal_fields = {}
+            images = output.get("images")
+            multimodal_fields = output.get("multimodal_fields", {})
         else:
             prompt_ids, images, multimodal_fields = self._tokenize_prompts(prompts)
             completion_ids, logprobs = self._generate_single_turn(prompt_ids, images, multimodal_fields)
@@ -1813,6 +1818,7 @@ class GRPOTrainer(_BaseTrainer):
             extra_fields,
             images,
             tool_images,
+            multimodal_fields,
         )
 
     def _generate_and_score_completions(
@@ -1871,9 +1877,10 @@ class GRPOTrainer(_BaseTrainer):
             extra_fields,
             images,
             tool_images,
+            multimodal_fields,
         ) = self._generate(prompts)
         if images is None:
-            images = dataset_images  # restore dataset images (rollout_func path returns None)
+            images = dataset_images  # restore dataset images (standard path)
 
         # Convert lists of token IDs to padded tensors
         prompt_ids = [torch.tensor(ids) for ids in prompt_ids_list]
@@ -1939,7 +1946,22 @@ class GRPOTrainer(_BaseTrainer):
         # When tool images are present (from _tool_call_loop), use image_processor directly and build
         # mm_token_type_ids from prompt_completion_ids. Otherwise, use the full processor pipeline
         # which returns model-specific keys (image_sizes, pixel_attention_mask, etc.).
-        if self.tools and any(imgs for imgs in tool_images) and self._is_vlm:
+        # Rollout path: multimodal_fields is a LIST of per-turn dicts (one per
+        # flattened turn-example) from _tokenize_prompts -> already aligned to each
+        # example's prompt_ids. Batch them; set num_images=[1]*N so
+        # split_pixel_values_by_grid can split before the shuffle. Build
+        # mm_token_type_ids in 5b (AFTER the extension blocks).
+        if self.rollout_func is not None and multimodal_fields:
+            mm_list = multimodal_fields if isinstance(multimodal_fields, list) else [multimodal_fields]
+            pv = [m["pixel_values"] for m in mm_list if m and m.get("pixel_values") is not None]
+            gt = [m["image_grid_thw"] for m in mm_list if m and m.get("image_grid_thw") is not None]
+            forward_kwargs = {}
+            if pv:
+                forward_kwargs["pixel_values"] = torch.cat(pv, dim=0).to(device=device)
+            if gt:
+                forward_kwargs["image_grid_thw"] = torch.cat(gt, dim=0).to(device=device)
+            num_images = [1 if (m and m.get("pixel_values") is not None) else 0 for m in mm_list]
+        elif self.tools and any(imgs for imgs in tool_images) and self._is_vlm:
             flat_images = [img for img_list in images if img_list for img in img_list]
             image_inputs = self.processing_class.image_processor(images=flat_images, return_tensors="pt")
             image_inputs = super()._prepare_inputs(image_inputs)
@@ -1984,6 +2006,14 @@ class GRPOTrainer(_BaseTrainer):
             forward_kwargs["mm_token_type_ids"] = torch.cat(
                 [mm_token_type_ids, mm_token_type_ids.new_zeros(completion_ids.shape)], dim=1
             )
+
+        # Rollout VLM path: build mm_token_type_ids over the FULL prompt_completion_ids,
+        # AFTER the extension blocks (same reasoning as the tool-images block below).
+        if self.rollout_func is not None and "image_grid_thw" in forward_kwargs and self._is_vlm:
+            mm_ids = torch.zeros_like(prompt_completion_ids)
+            if self._image_pad_token_id is not None:
+                mm_ids[prompt_completion_ids == self._image_pad_token_id] = 1
+            forward_kwargs["mm_token_type_ids"] = mm_ids
 
         # For VLM tool images: build token type IDs from the full prompt_completion_ids.
         # This must happen AFTER the token_type_ids/mm_token_type_ids extension blocks above,
@@ -2139,7 +2169,22 @@ class GRPOTrainer(_BaseTrainer):
         rewards_per_func = self._calculate_rewards(inputs, prompts, completions, completion_ids_list)
         num_generations = self.num_generations if mode == "train" else self.num_generations_eval
 
-        if self.multi_objective_aggregation == "sum_then_normalize":
+        # Per-turn Markovian rollout (outcome-GRPO): advantages were standardized over
+        # episodes and broadcast to turns inside the rollout. Use them directly and skip
+        # the native rewards.view(-1, num_generations) standardization (which assumes
+        # #examples == n * num_generations -- false for variable-length per-turn data).
+        precomputed_adv = len(inputs) > 0 and all(("advantages" in inp) for inp in inputs)
+        if precomputed_adv:
+            rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
+            advantages = torch.tensor(
+                [float(a) for a in extra_fields["advantages"]], device=device, dtype=torch.float32
+            )
+            all_process_advantages = (
+                self.accelerator.gather(advantages)
+                if self.accelerator.num_processes > 1 else advantages.clone()
+            )
+            is_std_zero = torch.zeros_like(rewards, dtype=torch.bool)
+        elif self.multi_objective_aggregation == "sum_then_normalize":
             # Apply weights to each reward function's output and sum
             rewards = (rewards_per_func * self.reward_weights.to(device).unsqueeze(0)).nansum(dim=1)
             mean_grouped_rewards = rewards.view(-1, num_generations).mean(dim=1)
@@ -2184,13 +2229,14 @@ class GRPOTrainer(_BaseTrainer):
                 "'sum_then_normalize' or 'normalize_then_sum'."
             )
 
-        # Slice to keep only the local part of the data
-        process_slice = slice(
-            self.accelerator.process_index * len(prompts),
-            (self.accelerator.process_index + 1) * len(prompts),
-        )
-        all_process_advantages = advantages.clone()  # keep the aggregated advantages for logging
-        advantages = advantages[process_slice]
+        if not precomputed_adv:
+            # Slice to keep only the local part of the data
+            process_slice = slice(
+                self.accelerator.process_index * len(prompts),
+                (self.accelerator.process_index + 1) * len(prompts),
+            )
+            all_process_advantages = advantages.clone()  # keep the aggregated advantages for logging
+            advantages = advantages[process_slice]
 
         # Calculate mean reward per function, but only for samples where the function was applied (non-NaN values)
         for i, reward_func_name in enumerate(self.reward_func_names):
@@ -2296,7 +2342,7 @@ class GRPOTrainer(_BaseTrainer):
             output["mm_token_type_ids"] = forward_kwargs["mm_token_type_ids"]
         if "image_position_ids" in forward_kwargs:
             output["image_position_ids"] = forward_kwargs["image_position_ids"]
-        if images is not None:
+        if num_images is not None:
             output["num_images"] = num_images
         if tool_mask is not None:
             output["tool_mask"] = tool_mask
@@ -2321,6 +2367,7 @@ class GRPOTrainer(_BaseTrainer):
             inputs.get("pixel_attention_mask"),
             inputs.get("image_sizes"),
             inputs.get("image_position_ids"),
+            inputs.get("mm_token_type_ids"),
         )
 
         # Apply tool_mask (from env_mask) for loss computation in multi-turn training scenarios
@@ -2705,7 +2752,14 @@ class GRPOTrainer(_BaseTrainer):
                     images = []
                     for image_list in self._logs["images"]:
                         if image_list:
-                            images.append([logging_backend.Image(image) for image in image_list])
+                            flat = []
+                            for image in image_list:
+                                # tolerate accidental extra nesting ([PIL] vs PIL)
+                                if isinstance(image, (list, tuple)):
+                                    flat.extend(image)
+                                else:
+                                    flat.append(image)
+                            images.append([logging_backend.Image(im) for im in flat])
                         else:
                             images.append([])
                     df = pd.concat(
